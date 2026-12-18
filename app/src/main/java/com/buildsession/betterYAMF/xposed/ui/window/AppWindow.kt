@@ -17,7 +17,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
@@ -30,7 +29,8 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.TypedValue
 import android.view.Display
-import android.view.GestureDetector
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
 import android.view.Gravity
 import android.view.IRotationWatcher
 import android.view.InputDevice
@@ -51,8 +51,6 @@ import android.widget.ImageButton
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
-import androidx.dynamicanimation.animation.FlingAnimation
-import androidx.dynamicanimation.animation.flingAnimationOf
 import androidx.wear.widget.RoundedDrawable
 import com.github.kyuubiran.ezxhelper.utils.argTypes
 import com.github.kyuubiran.ezxhelper.utils.args
@@ -85,9 +83,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.lang.reflect.Method
 import kotlin.math.floor
-import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.pow
-import kotlin.math.sign
 import kotlin.math.sqrt
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.toDrawable
@@ -118,7 +115,11 @@ class AppWindow(
     private val rotationWatcher = RotationWatcher()
     private val screenRotationWatcher = object : IRotationWatcher.Stub() {
         override fun onRotationChanged(rotation: Int) {
-            runMain { keepInScreenAfterRotation(rotation) }
+            runMain {
+                if (isDestroyed) return@runMain
+                cancelHeaderDrag()
+                keepInScreenAfterRotation(rotation)
+            }
         }
     }
     private val surfaceOnTouchListener = SurfaceOnTouchListener()
@@ -142,8 +143,19 @@ class AppWindow(
     private var params = WindowManager.LayoutParams()
     private var paramsBg = WindowManager.LayoutParams()
     private var keepInScreenAnimator: ValueAnimator? = null
-    private var xFlingAnimation: FlingAnimation? = null
-    private var yFlingAnimation: FlingAnimation? = null
+    private var gestureEpoch = 0
+    private var moveTracker: VelocityTracker? = null
+    private var fingerX = 0f
+    private var fingerY = 0f
+    private var movingX = 0
+    private var movingY = 0
+    private var moveQueued = false
+    private var miniCorner: Int? = null
+    private val moveFrame = Runnable {
+        moveQueued = false
+        if (draggingHeader && moveTracker != null && !isDestroyed && !compactTransition)
+            position(movingX, movingY)
+    }
     private var lastSurfaceWidth = 0
     private var lastSurfaceHeight = 0
     private var lastSurfaceDpi = 0
@@ -345,25 +357,22 @@ class AppWindow(
             Log.w(TAG, "Unable to watch main display rotation", error)
         }
 
-        binding.rootClickMask.setOnTouchListener { _, event ->
-            moveGestureDetector.onTouchEvent(event)
-            moveToTopIfNeed(event)
-
-            finishMoveGesture(event)
-            true
+        binding.rootClickMask.setOnTouchListener(::moveWindow)
+        binding.rootClickMask.contentDescription = "点击恢复小窗，拖动调整位置"
+        binding.rootClickMask.setOnClickListener {
+            if (!compactTransition && !isDestroyed) {
+                if (isCollapsed) {
+                    isMini = false
+                    changeCollapsed()
+                } else if (isMini) changeMini()
+            }
         }
 
         binding.rootClickMask.elevation = 32.dpToPx()
         binding.rootClickMask.isClickable = true
         binding.ibSuper.contentDescription = "小窗菜单，按住拖动"
         binding.cvBarClickMask.contentDescription = "上滑关闭，下滑全屏"
-        binding.ibSuper.setOnTouchListener { _, event ->
-            moveGestureDetector.onTouchEvent(event)
-            moveToTopIfNeed(event)
-
-            finishMoveGesture(event)
-            false
-        }
+        binding.ibSuper.setOnTouchListener(::moveWindow)
 
         binding.ibSuper.setOnClickListener {
             if (draggingHeader || isDestroyed || isCollapsed || isMini || compactTransition) return@setOnClickListener
@@ -583,8 +592,7 @@ class AppWindow(
 
         mainScope.cancel()
         keepInScreenAnimator?.cancel()
-        xFlingAnimation?.cancel()
-        yFlingAnimation?.cancel()
+        cancelHeaderDrag()
         surfaceView.animate().cancel()
         binding.cvParent.animate().cancel()
 
@@ -901,35 +909,104 @@ class AppWindow(
         }
     }
 
-    private fun finishMoveGesture(event: MotionEvent) {
-        if (event.action != MotionEvent.ACTION_UP && event.action != MotionEvent.ACTION_CANCEL) return
-
-        if (compactTransition || isDestroyed) return
-        xFlingAnimation?.cancel()
-        yFlingAnimation?.cancel()
-        val dropTarget = currentHighlightedCorner
-        if (event.action == MotionEvent.ACTION_UP && draggingHeader && !isMini && !isCollapsed && dropTarget in 0..5)
-            restoreAt = dragOrigin
-        currentHighlightedCorner = -1
-        hideCornerDropZone()
-
-        if (event.action == MotionEvent.ACTION_CANCEL) {
-            keepInScreen()
-            return
-        }
-        when {
-            isCollapsed && draggingHeader -> settleCompact()
-            dropTarget in 0..3 && !isMini && !isCollapsed -> changeMini(dropTarget)
-            dropTarget in 4..5 && !isCollapsed -> {
-                // Align the bubble with the finger, not the centre of the old window.
-                pendingEdge = (dropTarget == 5) to event.rawY.toInt()
-                changeCollapsed()
-            }
-            else -> keepInScreen()
+    private fun position(x: Int, y: Int) {
+        if (isDestroyed || !binding.root.isAttachedToWindow || (x == params.x && y == params.y)) return
+        params.x = x
+        params.y = y
+        runCatching {
+            Instances.windowManager.updateViewLayout(binding.root, params)
+            if (config.windowMode == 1) updateSmoothBounds()
         }
     }
 
-    private fun getScreenSize(expectedRotation: Int? = null): Pair<Int, Int> {
+    private fun cancelHeaderDrag() {
+        gestureEpoch++
+        keepInScreenAnimator?.cancel()
+        moveTracker?.recycle()
+        moveTracker = null
+        if (moveQueued) binding.root.removeCallbacks(moveFrame)
+        moveQueued = false
+        dragOrigin = null
+        draggingHeader = false
+        currentHighlightedCorner = -1
+        hideCornerDropZone()
+    }
+
+    private fun moveWindow(view: View, event: MotionEvent): Boolean {
+        if (isDestroyed || compactTransition) return false
+        val action = event.actionMasked
+        val config = ViewConfiguration.get(context)
+        if (action == MotionEvent.ACTION_DOWN) {
+            cancelHeaderDrag()
+            dragOrigin = params.x to params.y
+            fingerX = event.rawX
+            fingerY = event.rawY
+            moveTracker = VelocityTracker.obtain()
+        }
+        val tracker = moveTracker ?: return true
+        val origin = dragOrigin ?: return true
+        if (action == MotionEvent.ACTION_CANCEL || event.pointerCount != 1) {
+            val moved = draggingHeader
+            cancelHeaderDrag()
+            if (moved) settleTo(PadRelease.Point(origin.first, origin.second))
+            return true
+        }
+        // The window itself moves every frame. A local-coordinate detector
+        // measures mostly zero velocity and may even reverse the fling.
+        val sample = MotionEvent.obtain(event)
+        sample.setLocation(event.rawX, event.rawY)
+        try { tracker.addMovement(sample) } finally { sample.recycle() }
+        val dx = event.rawX - fingerX
+        val dy = event.rawY - fingerY
+        val slop = config.scaledTouchSlop.toFloat()
+        if (dx * dx + dy * dy > slop * slop) draggingHeader = true
+        if (draggingHeader) {
+            movingX = origin.first + dx.roundToInt()
+            movingY = origin.second + dy.roundToInt()
+            if (!isCollapsed) {
+                showCornerDropZone()
+                val zone = cornerDropZoneView?.updateHighlight(event.rawX, event.rawY) ?: -1
+                if (zone >= 0 && zone != currentHighlightedCorner)
+                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                currentHighlightedCorner = zone
+            }
+            if (!moveQueued && action == MotionEvent.ACTION_MOVE) {
+                moveQueued = true
+                binding.root.postOnAnimation(moveFrame)
+            }
+        }
+        if (action != MotionEvent.ACTION_UP) return true
+        val dragged = draggingHeader
+        val drop = currentHighlightedCorner
+        val touch = !event.isFromSource(InputDevice.SOURCE_MOUSE)
+        tracker.computeCurrentVelocity(1000, config.scaledMaximumFlingVelocity.toFloat())
+        val vx = if (touch) tracker.xVelocity else 0f
+        val vy = if (touch) tracker.yVelocity else 0f
+        cancelHeaderDrag()
+        if (dragged) position(movingX, movingY)
+        moveToTopIfNeed(event)
+        if (!dragged) {
+            view.performClick()
+            return true
+        }
+        if (!isMini && !isCollapsed && drop in 0..5) restoreAt = origin
+        when {
+            drop in 0..3 && !isMini && !isCollapsed -> changeMini(drop)
+            drop in 4..5 && !isCollapsed -> {
+                pendingEdge = (drop == 5) to event.rawY.toInt()
+                changeCollapsed()
+            }
+            else -> {
+                if (isMini && !isCollapsed) miniCorner = null
+                settleTo(landing(vx, vy))
+            }
+        }
+        return true
+    }
+
+    private data class ScreenBounds(val width: Int, val height: Int, val top: Int)
+
+    private fun getScreenSize(expectedRotation: Int? = null): ScreenBounds {
         val metrics = getRealScreenMetrics()
         var width = metrics.widthPixels
         var height = metrics.heightPixels
@@ -951,62 +1028,61 @@ class AppWindow(
             android.view.WindowInsets.Type.mandatorySystemGestures() or
                 android.view.WindowInsets.Type.navigationBars()
         )?.bottom ?: 0
-        return width to PadMotion.usableHeight(height, top, bottom, 1.dpToPx(), !isMini && !isCollapsed)
+        return ScreenBounds(width,
+            PadMotion.usableHeight(height, top, bottom, 1.dpToPx(), !isMini && !isCollapsed), top)
     }
 
     private fun keepInScreenAfterRotation(rotation: Int, pass: Int = 0) {
+        val epoch = gestureEpoch
         binding.root.postOnAnimation {
+            if (isDestroyed || gestureEpoch != epoch || moveTracker != null) return@postOnAnimation
             keepInScreen(animate = false, expectedRotation = rotation)
-            if (pass < 2) {
-                binding.root.postDelayed({ keepInScreenAfterRotation(rotation, pass + 1) }, 32L)
+            if (pass < 2) binding.root.postDelayed({
+                if (!isDestroyed && gestureEpoch == epoch) keepInScreenAfterRotation(rotation, pass + 1)
+            }, 32L)
+        }
+    }
+
+    private fun landing(vx: Float = 0f, vy: Float = 0f, rotation: Int? = null): PadRelease.Point {
+        val (sw, sh) = getScreenSize(rotation)
+        val mode = when {
+            isCollapsed -> PadRelease.Mode.BUBBLE
+            isMini -> PadRelease.Mode.MINI
+            else -> PadRelease.Mode.WINDOW
+        }
+        val w = binding.root.width
+        val h = binding.root.height
+        val point = PadRelease.land(mode, params.x, params.y, w, h, sw, sh, 1.dpToPx(), vx, vy, miniCorner)
+        if (mode == PadRelease.Mode.MINI) miniCorner = PadRelease.corner(point.x + w/2, point.y + h/2, sw, sh)
+        return point
+    }
+
+    private fun settleTo(target: PadRelease.Point, animate: Boolean = true) {
+        keepInScreenAnimator?.cancel()
+        val x = params.x
+        val y = params.y
+        if (target.x == x && target.y == y) return
+        if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
+            position(target.x, target.y)
+            return
+        }
+        keepInScreenAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (isMini || isCollapsed) 265L else 205L
+            interpolator = android.animation.TimeInterpolator { PadRelease.settle(it) }
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                position(x + ((target.x - x) * f).roundToInt(), y + ((target.y - y) * f).roundToInt())
             }
+            start()
         }
     }
 
     private fun keepInScreen(animate: Boolean = true, expectedRotation: Int? = null) {
+        val epoch = gestureEpoch
         binding.root.post {
-            if (isDestroyed || !binding.root.isAttachedToWindow || compactTransition) return@post
-            val params = binding.root.layoutParams as WindowManager.LayoutParams
-            val (screenWidth, screenHeight) = getScreenSize(expectedRotation)
-
-            val windowWidth = binding.root.width
-            val windowHeight = binding.root.height
-
-            val minX = 0
-            val minY = 0
-            val maxX = (screenWidth - windowWidth).coerceAtLeast(0)
-            val maxY = (screenHeight - windowHeight).coerceAtLeast(0)
-
-            val targetX = params.x.coerceIn(minX, maxX)
-            val targetY = params.y.coerceIn(minY, maxY)
-
-            if (targetX == params.x && targetY == params.y) return@post
-
-            keepInScreenAnimator?.cancel()
-
-            if (animate) {
-                val startX = params.x
-                val startY = params.y
-                keepInScreenAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 300
-                    interpolator = DecelerateInterpolator()
-                    addUpdateListener { animation ->
-                        val fraction = animation.animatedValue as Float
-                        params.x = (startX + (targetX - startX) * fraction).toInt()
-                        params.y = (startY + (targetY - startY) * fraction).toInt()
-                        runCatching {
-                            Instances.windowManager.updateViewLayout(binding.root, params)
-                        }
-                    }
-                    start()
-                }
-            } else {
-                params.x = targetX
-                params.y = targetY
-                runCatching {
-                    Instances.windowManager.updateViewLayout(binding.root, params)
-                }
-            }
+            if (epoch != gestureEpoch || moveTracker != null || isDestroyed ||
+                !binding.root.isAttachedToWindow || compactTransition) return@post
+            settleTo(landing(rotation = expectedRotation), animate)
         }
     }
 
@@ -1024,32 +1100,45 @@ class AppWindow(
         val initialViewWidth = if (view.width > 0) view.width else startWidth
         val initialViewHeight = if (view.height > 0) view.height else startHeight
         
-        val centerX = params.x + initialWindowWidth / 2
-        val centerY = params.y + initialWindowHeight / 2
-
+        val fromX = params.x
+        val fromY = params.y
+        val (sw, sh, top) = getScreenSize()
+        val density = 1.dpToPx()
+        val targetW = (initialWindowWidth + endWidth - initialViewWidth).coerceAtLeast(0)
+        val targetH = (initialWindowHeight + endHeight - initialViewHeight).coerceAtLeast(0)
+        val edge = pendingEdge
+        val restoring = !isCollapsed && !isMini && endWidth > 0 && view === binding.cvBackground
+        val destination = when {
+            restoring -> restoreAt?.let {
+                PadRelease.land(PadRelease.Mode.WINDOW, it.first, it.second, targetW, targetH, sw, sh, density)
+            }
+            isCollapsed && edge != null -> PadRelease.land(PadRelease.Mode.BUBBLE,
+                if (edge.first) sw else 0, edge.second - top - targetH / 2,
+                targetW, targetH, sw, sh, density)
+            isMini && !isCollapsed -> PadRelease.land(PadRelease.Mode.MINI,
+                fromX, fromY, targetW, targetH, sw, sh, density, corner = miniCorner)
+            else -> null
+        }
+        // Move and scale in the same frame. The old centered resize followed
+        // by a hard position change visibly teleported across the display.
         animateResize(
             view, startWidth, endWidth, startHeight, endHeight, context,
-            onUpdate = { currentViewWidth, currentViewHeight ->
-                if (view === binding.cvBackground && pinnedContent) {
-                    scaleContent(currentViewWidth, currentViewHeight)
-                }
-                val currentParams = binding.root.layoutParams as WindowManager.LayoutParams
-                val displayMetrics = getRealScreenMetrics()
-                val screenWidth = displayMetrics.widthPixels
-                val screenHeight = displayMetrics.heightPixels
-                
-                val currentWindowWidth = initialWindowWidth + (currentViewWidth - initialViewWidth)
-                val currentWindowHeight = initialWindowHeight + (currentViewHeight - initialViewHeight)
-                
-                // Keep window within screen boundaries during resize
-                val targetX = centerX - currentWindowWidth / 2
-                val targetY = centerY - currentWindowHeight / 2
-                
-                currentParams.x = targetX.coerceIn(0, (screenWidth - currentWindowWidth).coerceAtLeast(0))
-                currentParams.y = targetY.coerceIn(0, (screenHeight - currentWindowHeight).coerceAtLeast(0))
-                
-                runCatching {
-                    Instances.windowManager.updateViewLayout(binding.root, currentParams)
+            baseDuration = if (view === binding.appIcon) 115L else 240L,
+            onUpdate = { width, height ->
+                if (!isDestroyed) {
+                    if (view === binding.cvBackground && pinnedContent) scaleContent(width, height)
+                    val t = if (startWidth != endWidth)
+                        (width - startWidth).toFloat() / (endWidth - startWidth) else 1f
+                    val w = initialWindowWidth + width - initialViewWidth
+                    val h = initialWindowHeight + height - initialViewHeight
+                    val x = destination?.let { fromX + ((it.x - fromX) * t).roundToInt() }
+                        ?: (fromX + (initialWindowWidth - w) / 2)
+                    val y = destination?.let { fromY + ((it.y - fromY) * t).roundToInt() }
+                        ?: (fromY + (initialWindowHeight - h) / 2)
+                    // A corner drop can start partly off-screen. Clamping that
+                    // first frame would pull the window away from the finger.
+                    if (destination != null && t < 1f) position(x, y)
+                    else position(PadMotion.clamp(x, sw, w, 0), PadMotion.clamp(y, sh, h, 0))
                 }
             },
             onEnd = onEnd
@@ -1109,11 +1198,10 @@ class AppWindow(
         binding.ibRightResize.visibility = View.VISIBLE
         binding.root.postOnAnimation {
             compactTransition = false
-            if (!isDestroyed && !isMini && !isCollapsed && at != null) {
-                params.x = at.first
-                params.y = at.second
-                runCatching { Instances.windowManager.updateViewLayout(binding.root, params) }
-                keepInScreen(false)
+            if (!isDestroyed && !isMini && !isCollapsed && at != null && moveTracker == null) {
+                val (sw, sh) = getScreenSize()
+                settleTo(PadRelease.land(PadRelease.Mode.WINDOW, at.first, at.second,
+                    binding.root.width, binding.root.height, sw, sh, 1.dpToPx()))
             }
         }
     }
@@ -1121,30 +1209,16 @@ class AppWindow(
     private var pendingEdge: Pair<Boolean, Int>? = null
 
     private fun settleCompact() {
+        val epoch = gestureEpoch
         binding.root.postOnAnimation {
-            if (isDestroyed || !isCollapsed || !binding.root.isAttachedToWindow) return@postOnAnimation
-            val (sw,sh) = getScreenSize()
+            if (isDestroyed || !isCollapsed || !binding.root.isAttachedToWindow || gestureEpoch != epoch) return@postOnAnimation
             val edge = pendingEdge
             pendingEdge = null
-            val anchor = if (edge == null) params.x else if (edge.first) sw else 0
-            val targetY = if (edge == null) params.y else
-                edge.second - (getRealScreenMetrics().heightPixels - sh) - binding.root.height / 2
-            val x = PadMotion.edge(anchor, sw, binding.root.width, 6.dpToPx().toInt())
-            val y = PadMotion.clamp(targetY, sh, binding.root.height, 36.dpToPx().toInt())
-            val oldX = params.x
-            val oldY = params.y
-            keepInScreenAnimator?.cancel()
-            keepInScreenAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 210L
-                interpolator = DecelerateInterpolator(1.6f)
-                addUpdateListener {
-                    if (isDestroyed || !isCollapsed) return@addUpdateListener
-                    val f = it.animatedValue as Float
-                    params.x = oldX + ((x - oldX) * f).toInt()
-                    params.y = oldY + ((y - oldY) * f).toInt()
-                    runCatching { Instances.windowManager.updateViewLayout(binding.root, params) }
-                }
-                start()
+            if (edge == null) settleTo(landing()) else {
+                val (sw, sh, top) = getScreenSize()
+                settleTo(PadRelease.land(PadRelease.Mode.BUBBLE, if (edge.first) sw else 0,
+                    edge.second - top - binding.root.height / 2,
+                    binding.root.width, binding.root.height, sw, sh, 1.dpToPx()))
             }
         }
     }
@@ -1153,8 +1227,6 @@ class AppWindow(
         if (isDestroyed || compactTransition) return
         rememberNormal()
         keepInScreenAnimator?.cancel()
-        xFlingAnimation?.cancel()
-        yFlingAnimation?.cancel()
         cancelVirtualDisplayTouch()
         isCollapsed = false
         isResize = false
@@ -1163,6 +1235,7 @@ class AppWindow(
         pinContent()
         if (isMini) {
             isMini = false
+            miniCorner = null
             animateResizeCentered(binding.cvBackground,
                 binding.cvBackground.width, originalWidth,
                 binding.cvBackground.height, originalHeight) {
@@ -1177,6 +1250,9 @@ class AppWindow(
             return
         }
         isMini = true
+        val (sw, sh) = getScreenSize()
+        miniCorner = targetCorner ?: PadRelease.corner(params.x + binding.root.width / 2,
+            params.y + binding.root.height / 2, sw, sh)
         binding.rootClickMask.visibility = View.VISIBLE
         binding.rlBarControllerBottom.visibility = View.GONE
         binding.rlBarControllerSide.visibility = View.GONE
@@ -1188,7 +1264,7 @@ class AppWindow(
         animateResizeCentered(binding.cvBackground,
             originalWidth, originalWidth / 2, originalHeight, originalHeight / 2) {
             compactTransition = false
-            if (targetCorner != null) snapMiniToCorner(targetCorner) else keepInScreen()
+            keepInScreen()
         }
     }
 
@@ -1231,6 +1307,8 @@ class AppWindow(
 
     private fun expandWindow() {
         isCollapsed = false
+        pendingEdge = null
+        miniCorner = null
         binding.background.visibility = View.VISIBLE
         binding.cvParent.setContentPadding(0, 0, 0, 0)
 
@@ -1265,28 +1343,6 @@ class AppWindow(
             }
 
             isResize = true
-        }
-    }
-
-    private fun snapMiniToCorner(corner: Int) {
-        binding.root.post {
-            if (isDestroyed || !isMini) return@post
-            val (sw, sh) = getScreenSize()
-            val maxX = (sw - binding.root.width).coerceAtLeast(0)
-            val maxY = (sh - binding.root.height).coerceAtLeast(0)
-            val margin = 12.dpToPx().toInt()
-            val params = binding.root.layoutParams as WindowManager.LayoutParams
-            params.x = if (corner == 1 || corner == 3) {
-                (maxX - margin).coerceAtLeast(0)
-            } else {
-                margin.coerceAtMost(maxX)
-            }
-            params.y = if (corner == 2 || corner == 3) {
-                (maxY - margin).coerceAtLeast(0)
-            } else {
-                margin.coerceAtMost(maxY)
-            }
-            runCatching { Instances.windowManager.updateViewLayout(binding.root, params) }
         }
     }
 
@@ -1584,141 +1640,6 @@ class AppWindow(
         }
     }
 
-    private val moveGestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        var startX = 0
-        var startY = 0
-        var lastX = 0F
-        var lastY = 0F
-        var last2X = 0F
-        var last2Y = 0F
-
-        override fun onDown(e: MotionEvent): Boolean {
-            xFlingAnimation?.cancel()
-            yFlingAnimation?.cancel()
-            keepInScreenAnimator?.cancel()
-            val params = binding.root.layoutParams as WindowManager.LayoutParams
-            startX = params.x
-            startY = params.y
-            dragOrigin = startX to startY
-            draggingHeader = false
-            currentHighlightedCorner = -1
-            return true
-        }
-
-
-        override fun onScroll(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            distanceX: Float,
-            distanceY: Float
-        ): Boolean {
-            e1 ?: return false
-            val params = binding.root.layoutParams as WindowManager.LayoutParams
-            if (isDestroyed || compactTransition) return false
-            draggingHeader = true
-            params.x = (startX + (e2.rawX - e1.rawX)).toInt()
-            params.y = (startY + (e2.rawY - e1.rawY)).toInt()
-            Instances.windowManager.updateViewLayout(binding.root, params)
-            if (config.windowMode == 1) updateSmoothBounds()
-            last2X = lastX
-            last2Y = lastY
-            lastX = e2.rawX
-            lastY = e2.rawY
-
-            if (!isCollapsed) {
-                showCornerDropZone()
-                val zone = cornerDropZoneView?.updateHighlight(e2.rawX, e2.rawY) ?: -1
-                if (zone >= 0 && zone != currentHighlightedCorner)
-                    binding.root.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                currentHighlightedCorner = zone
-            }
-            return true
-        }
-
-        override fun onFling(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            velocityX: Float,
-            velocityY: Float
-        ): Boolean {
-            e1 ?: return false
-            if (e1.source == InputDevice.SOURCE_MOUSE) return false
-            if (currentHighlightedCorner != -1) return false
-            val params = binding.root.layoutParams as WindowManager.LayoutParams
-            val displayMetrics = getRealScreenMetrics()
-            val screenWidth = displayMetrics.widthPixels
-            val screenHeight = displayMetrics.heightPixels
-            val windowWidth = binding.root.width
-            val windowHeight = binding.root.height
-
-            val minX = 0f
-            val maxX = (screenWidth - windowWidth).toFloat()
-            val minY = 0f
-            val maxY = (screenHeight - windowHeight).toFloat()
-
-            runCatching {
-                if (sign(velocityX) != sign(e2.rawX - last2X)) return@runCatching
-                xFlingAnimation = flingAnimationOf({
-                    params.x = it.toInt()
-                    runCatching { 
-                        Instances.windowManager.updateViewLayout(binding.root, params)
-                        if (config.windowMode == 1) updateSmoothBounds()
-                    }
-                }, {
-                    params.x.toFloat()
-                })
-                    .setStartVelocity(velocityX)
-                    // If already outside, don't set boundaries here to avoid instant snap.
-                    // keepInScreen() will handle it after the fling or on release.
-                    .apply {
-                        if (params.x >= minX && params.x <= maxX) {
-                            setMinValue(minX)
-                            setMaxValue(maxX)
-                        }
-                    }
-                xFlingAnimation?.addEndListener { _, _, _, _ ->
-                    keepInScreen()
-                }
-                xFlingAnimation?.start()
-            }
-            runCatching {
-                if (sign(velocityY) != sign(e2.rawY - last2Y)) return@runCatching
-                yFlingAnimation = flingAnimationOf({
-                    params.y = it.toInt()
-                    runCatching { 
-                        Instances.windowManager.updateViewLayout(binding.root, params)
-                        if (config.windowMode == 1) updateSmoothBounds()
-                    }
-                }, {
-                    params.y.toFloat()
-                })
-                    .setStartVelocity(velocityY)
-                    .apply {
-                        if (params.y >= minY && params.y <= maxY) {
-                            setMinValue(minY)
-                            setMaxValue(maxY)
-                        }
-                    }
-                yFlingAnimation?.addEndListener { _, _, _, _ ->
-                    keepInScreen()
-                }
-                yFlingAnimation?.start()
-            }
-            return true
-        }
-
-        override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (isDestroyed || compactTransition) return true
-            if (isCollapsed) {
-                isMini = false // Always restore to Normal window from Collapsed state
-                changeCollapsed()
-            } else if (isMini) {
-                changeMini()
-            }
-            return true
-        }
-    })
-
     private fun showCornerDropZone() {
         if (cornerDropZoneView == null) {
             cornerDropZoneView = CornerDropZoneView(context)
@@ -1743,122 +1664,59 @@ class AppWindow(
 
     private inner class CornerDropZoneView(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        private val radius: Float
-            get() {
-                val dm = getRealScreenMetrics()
-                return if (dm.widthPixels > dm.heightPixels) {
-                    dm.heightPixels * 0.20f
-                } else {
-                    dm.widthPixels * 0.20f
-                }
-            }
-        private val proximityRadius: Float
-            get() = radius * 1.75f
-        
-        private var currentCorner = -1 // -1: none, 0: TL, 1: TR, 2: BL, 3: BR
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f.dpToPx()
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val area = RectF()
+        private val inset = 9.dpToPx()
+        private var currentCorner = -1
         private var isInsideActiveZone = false
 
-        init {
-            paint.style = Paint.Style.FILL
-            dashPaint.style = Paint.Style.STROKE
-            dashPaint.strokeWidth = 2f.dpToPx()
-            dashPaint.pathEffect = DashPathEffect(floatArrayOf(10f.dpToPx(), 10f.dpToPx()), 0f)
-        }
-
-        fun updateHighlight(rawX: Float, rawY: Float): Int {
-            if (isCollapsed) return -1 // Collapsed mode: no edge interaction
-
-            val dm = getRealScreenMetrics()
-            val sw = dm.widthPixels.toFloat()
-            val sh = dm.heightPixels.toFloat()
-            
-            val x = rawX
-            val y = rawY
-            
-            if (sw == 0f || sh == 0f) return -1
-
-            // Calculate distance to each corner using orientation-corrected coordinates
-            val distTL = sqrt(x.pow(2) + y.pow(2))
-            val distTR = sqrt((sw - x).pow(2) + y.pow(2))
-            val distBL = sqrt(x.pow(2) + (sh - y).pow(2))
-            val distBR = sqrt((sw - x).pow(2) + (sh - y).pow(2))
-
-            val minDist = min(distTL, min(distTR, min(distBL, distBR)))
-            
-            val corner = if (!isMini) { // Only Normal mode allows corner interaction
-                when {
-                    distTL == minDist && distTL < proximityRadius -> 0
-                    distTR == minDist && distTR < proximityRadius -> 1
-                    distBL == minDist && distBL < proximityRadius -> 2
-                    distBR == minDist && distBR < proximityRadius -> 3
-                    else -> -1
-                }
-            } else -1
-
-            if (corner != -1) {
-                currentCorner = corner
-                isInsideActiveZone = minDist < radius
-            } else {
-                // Check sides: 4 for Left, 5 for Right. Both Normal and Mini modes allow side interaction
-                currentCorner = when {
-                    x < proximityRadius -> 4
-                    x > sw - proximityRadius -> 5
-                    else -> -1
-                }
-                // Active zone: 5% width, 80% height centered
-                isInsideActiveZone = when (currentCorner) {
-                    4 -> x < sw * 0.05f && y > sh * 0.1f && y < sh * 0.9f
-                    5 -> x > sw * 0.95f && y > sh * 0.1f && y < sh * 0.9f
-                    else -> false
-                }
+        fun updateHighlight(x: Float, y: Float): Int {
+            val metrics = if (width <= 0 || height <= 0) getRealScreenMetrics() else null
+            val sw = (metrics?.widthPixels ?: width).toFloat()
+            val sh = (metrics?.heightPixels ?: height).toFloat()
+            val radius = minOf(sw, sh) * .20f
+            val side = minOf(sw * .05f, 44.dpToPx())
+            val active = PadRelease.zone(x, y, sw, sh, isMini, radius, side)
+            val visible = if (active >= 0) active else PadRelease.zone(x, y, sw, sh, isMini, radius, side, true)
+            if (visible != currentCorner || isInsideActiveZone != (active >= 0)) {
+                isInsideActiveZone = active >= 0
+                currentCorner = visible
+                invalidate()
             }
-
-            invalidate()
-            return if (isInsideActiveZone) currentCorner else -1
+            return active
         }
 
         override fun onDraw(canvas: Canvas) {
-            val dm = getRealScreenMetrics()
-            val w = dm.widthPixels.toFloat()
-            val h = dm.heightPixels.toFloat()
-            if (w == 0f || h == 0f || currentCorner == -1) return
-
-            when (currentCorner) {
-                0 -> drawCorner(canvas, 0f, 0f, 0f, 90f) // TL
-                1 -> drawCorner(canvas, w, 0f, 90f, 90f) // TR
-                2 -> drawCorner(canvas, 0f, h, 270f, 90f) // BL
-                3 -> drawCorner(canvas, w, h, 180f, 90f) // BR
-                4 -> drawSide(canvas, 0f, h * 0.1f, w * 0.05f, h * 0.9f) // Left
-                5 -> drawSide(canvas, w * 0.95f, h * 0.1f, w, h * 0.9f) // Right
+            if (currentCorner < 0 || width <= 0 || height <= 0) return
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val armed = isInsideActiveZone
+            val left = currentCorner and 1 == 0
+            paint.color = if (armed) 0xCC2875F5.toInt() else 0x75394150
+            stroke.color = if (armed) Color.WHITE else 0xB3FFFFFF.toInt()
+            if (currentCorner < 4) {
+                val size = minOf(w, h) * (if (armed) .20f else .16f)
+                val x = if (left) inset else w - inset - size
+                val y = if (currentCorner < 2) inset else h - inset - size
+                val r = size * .23f
+                area.set(x, y, x + size, y + size)
+                canvas.drawRoundRect(area, r, r, paint)
+                canvas.drawRoundRect(area, r, r, stroke)
+                area.inset(size * .34f, size * .29f)
+                canvas.drawRoundRect(area, r * .26f, r * .26f, stroke)
+                canvas.drawLine(x + size * .45f, y + size * .36f, x + size * .55f, y + size * .36f, stroke)
+            } else {
+                val span = if (armed) 20.dpToPx() else 10.dpToPx()
+                val x = if (left) inset else w - span - inset
+                val reach = minOf(h * .22f, 102.dpToPx())
+                area.set(x, h / 2 - reach, x + span, h / 2 + reach)
+                canvas.drawRoundRect(area, span, span, paint)
+                canvas.drawRoundRect(area, span, span, stroke)
             }
-        }
-
-        private fun drawCorner(canvas: Canvas, cx: Float, cy: Float, startAngle: Float, sweepAngle: Float) {
-            val color = if (isInsideActiveZone) Color.parseColor("#CC61D4FF") else Color.parseColor("#40FFFFFF")
-            val strokeColor = if (isInsideActiveZone) Color.parseColor("#FF61D4FF") else Color.WHITE
-
-            paint.color = color
-            dashPaint.color = strokeColor
-
-            val rectF = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
-            canvas.drawArc(rectF, startAngle, sweepAngle, true, paint)
-            canvas.drawArc(rectF, startAngle, sweepAngle, true, dashPaint)
-        }
-
-        private fun drawSide(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float) {
-            val color = if (isInsideActiveZone) Color.parseColor("#CC61D4FF") else Color.parseColor("#40FFFFFF")
-            val strokeColor = if (isInsideActiveZone) Color.parseColor("#FF61D4FF") else Color.WHITE
-
-            paint.color = color
-            dashPaint.color = strokeColor
-
-            val rectF = RectF(left, top, right, bottom)
-            val rx = 10f.dpToPx()
-            canvas.drawRoundRect(rectF, rx, rx, paint)
-            canvas.drawRoundRect(rectF, rx, rx, dashPaint)
         }
     }
 }
-

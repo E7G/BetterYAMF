@@ -17,7 +17,8 @@ internal object PadMotion {
     // Only full-size windows have a swipe handle. Leave room for the gesture
     // to start outside the system-owned bottom strip and continue downwards.
     fun usableHeight(height: Int, top: Int, bottom: Int, density: Float, handle: Boolean): Int {
-        val reserve = if (handle) maxOf(48f * density, bottom + 16f * density).toInt() else 0
+        val reserve = if (handle) maxOf(48f * density, bottom + 16f * density).toInt()
+            else bottom.coerceAtLeast(0)
         return (height - top.coerceAtLeast(0) - reserve).coerceAtLeast(1)
     }
 

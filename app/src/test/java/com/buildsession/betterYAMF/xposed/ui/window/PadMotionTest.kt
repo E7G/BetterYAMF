@@ -24,11 +24,20 @@ class PadMotionTest {
     }
 
     @Test fun largerInsetsAndCompactWindows() {
-        assertEquals(1151, PadMotion.usableHeight(1200, 49, 56, 1.75f, false))
+        assertEquals(1095, PadMotion.usableHeight(1200, 49, 56, 1.75f, false))
         assertEquals(1003, PadMotion.usableHeight(1200, 49, 120, 1.75f, true))
         assertEquals(1067, PadMotion.usableHeight(1200, 49, 0, 1.75f, true))
         assertEquals(1, PadMotion.usableHeight(40, 49, 56, 1.75f, true))
         assertEquals(133f, PadMotion.downThreshold(900f, 1.75f), 0.01f)
+    }
+
+    @Test fun bottomMiniClearsTabletTaskbar() {
+        for (bottom in listOf(0, 56, 120)) {
+            val usable = PadMotion.usableHeight(1200, 49, bottom, 1.75f, false)
+            val mini = PadRelease.land(PadRelease.Mode.MINI, 0, 0, 260, 390,
+                1920, usable, 1.75f, corner = 3)
+            assertEquals(1200 - bottom - 21, 49 + mini.y + 390)
+        }
     }
 
     @Test fun snapWithinDisplay() {
