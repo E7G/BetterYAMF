@@ -46,8 +46,7 @@ internal class QuickstepWindowTransition(private val onCommit: (Int) -> Unit) {
         var claimProgress = 0f
         var claimFingerX = 0f
         var claimFingerY = 0f
-        var grabRatioX = .5f
-        var grabRatioY = 1f
+        lateinit var grip: TaskCardGrip
         var animator: ValueAnimator? = null
         var framePending = false
         val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
@@ -180,14 +179,10 @@ internal class QuickstepWindowTransition(private val onCommit: (Int) -> Unit) {
             s.claimProgress = progress
             s.claimFingerX = fingerX.takeIf { it.isFinite() } ?: (s.width * .5f)
             s.claimFingerY = fingerY.takeIf { it.isFinite() } ?: (s.height * .5f)
-            // Preserve the real grab point instead of assuming every gesture
-            // starts at bottom-centre. Ratios are allowed slightly outside the
-            // task bounds because the finger commonly sits below the system
-            // card when Quickstep hands its leash to us.
-            s.grabRatioX = ((s.claimFingerX - s.claimStart.left) /
-                s.claimStart.width()).coerceIn(-.35f, 1.35f)
-            s.grabRatioY = ((s.claimFingerY - s.claimStart.top) /
-                s.claimStart.height()).coerceIn(-.25f, 1.50f)
+            s.grip = TaskCardGrip(
+                s.claimFingerX, s.claimFingerY, s.claimStart.left, s.claimStart.top,
+                s.claimStart.width(), s.claimStart.height(), s.density
+            )
             s.claimed = true
             // Once this stream belongs to YAMF, Overview must not be allowed to
             // peek through behind the live app leash—not even for the first
@@ -208,27 +203,12 @@ internal class QuickstepWindowTransition(private val onCommit: (Int) -> Unit) {
         val w = lerp(s.claimStart.width(), s.destination.width(), shrinkP)
         val h = lerp(s.claimStart.height(), s.destination.height(), shrinkP)
 
-        // Preserve the initial grab point for the whole gesture. The previous
-        // edge response moved it from the bottom to the top, making users push
-        // farther after the window had already reached the target area.
-        s.followRect.set(
-            x - s.grabRatioX * w,
-            y - s.grabRatioY * h,
-            x + (1f - s.grabRatioX) * w,
-            y + (1f - s.grabRatioY) * h
-        )
+        val left = s.grip.left(x, w, s.width)
+        val top = s.grip.top(y, h, s.topInset, s.height)
+        s.followRect.set(left, top, left + w, top + h)
 
-        // Keep the complete surface inside the usable display.
-        val minLeft = if (w <= s.width) 0f else s.width - w
-        val minTop = if (h <= s.height - s.topInset) s.topInset.toFloat() else s.height - h
-        if (s.followRect.left < minLeft) s.followRect.offset(minLeft - s.followRect.left, 0f)
-        if (s.followRect.right > s.width) s.followRect.offset(s.width - s.followRect.right, 0f)
-        if (s.followRect.top < minTop) s.followRect.offset(0f, minTop - s.followRect.top)
-        if (s.followRect.bottom > s.height) s.followRect.offset(0f, s.height - s.followRect.bottom)
-
-        // Start magnetism when the window's top-right edge approaches the
-        // quarter-circle. The finger can stay lower on the window instead of
-        // reaching the physical top-right corner of the display.
+        // Highlight the destination while dragging, but do not pull the card
+        // away from the finger. settle() animates to it after a valid release.
         val zoneRadius = 96f * s.density
         val horizontalGap = (s.width - s.followRect.right).coerceAtLeast(0f)
         val edgeDistance = hypot(horizontalGap, s.followRect.top.coerceAtLeast(0f))
@@ -236,14 +216,7 @@ internal class QuickstepWindowTransition(private val onCommit: (Int) -> Unit) {
         val windowProximity = if (shrinkP < .42f) 0f else
             ((attractionStart - edgeDistance) / (zoneRadius * .62f)).coerceIn(0f, 1f)
         s.targetReached = windowProximity >= .45f
-        val magneticInput = ((windowProximity - .30f) / .70f).coerceIn(0f, 1f)
-        val magneticP = smootherStep(magneticInput)
-        s.rect.set(
-            lerp(s.followRect.left, s.destination.left, magneticP),
-            lerp(s.followRect.top, s.destination.top, magneticP),
-            lerp(s.followRect.right, s.destination.right, magneticP),
-            lerp(s.followRect.bottom, s.destination.bottom, magneticP)
-        )
+        s.rect.set(s.followRect)
         scheduleApply(s)
     }
 
@@ -274,9 +247,6 @@ internal class QuickstepWindowTransition(private val onCommit: (Int) -> Unit) {
     }
 
     private fun lerp(from: Float, to: Float, progress: Float) = from + (to - from) * progress
-
-    private fun smootherStep(value: Float): Float =
-        value * value * value * (value * (value * 6f - 15f) + 10f)
 
     private fun isUsableSystemRect(s: Session, rect: RectF): Boolean {
         if (!rect.left.isFinite() || !rect.top.isFinite() ||

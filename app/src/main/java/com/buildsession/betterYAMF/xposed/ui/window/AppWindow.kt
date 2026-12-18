@@ -162,8 +162,10 @@ class AppWindow(
                 .apply { isAccessible = true }
         }.getOrNull()
     }
-    private var lastClickTime = 0L
-    private val DOUBLE_CLICK_TIME_DELTA: Long = 300
+    private var restoreAt: Pair<Int,Int>? = null
+    private var dragOrigin: Pair<Int,Int>? = null
+    private var draggingHeader = false
+    private var compactTransition = false
     private var isSuperShown = false
     private var cornerDropZoneView: CornerDropZoneView? = null
     private var currentHighlightedCorner = -1
@@ -351,54 +353,10 @@ class AppWindow(
             true
         }
 
-        binding.cvBarClickMask.setOnClickListener {
-            val clickTime = System.currentTimeMillis()
-            if (clickTime - lastClickTime < DOUBLE_CLICK_TIME_DELTA) {
-                isResize = false
-
-                binding.cvappIcon.visibility = View.INVISIBLE
-                animateAlpha(binding.rlBarControllerBottom, 1f, 0f) {
-                    binding.rlBarControllerBottom.visibility = View.GONE
-                }
-
-                animateScaleThenResize(
-                    binding.cvParent,
-                    1F, 1F,
-                    0F, 0F,
-                    0.5F, 0.5F,
-                    0, 0,
-                    context
-                ) {
-                    onDestroy()
-                }
-            }
-            lastClickTime = clickTime
-        }
-
-        binding.cvBarSideClickMask.setOnClickListener {
-            val clickTime = System.currentTimeMillis()
-            if (clickTime - lastClickTime < DOUBLE_CLICK_TIME_DELTA) {
-                isResize = false
-
-                binding.cvappIcon.visibility = View.INVISIBLE
-                animateAlpha(binding.rlBarControllerBottom, 1f, 0f) {
-                    binding.rlBarControllerBottom.visibility = View.GONE
-                }
-
-                animateScaleThenResize(
-                    binding.cvParent,
-                    1F, 1F,
-                    0F, 0F,
-                    0.5F, 0.5F,
-                    0, 0,
-                    context
-                ) {
-                    onDestroy()
-                }
-            }
-            lastClickTime = clickTime
-        }
-
+        binding.rootClickMask.elevation = 32.dpToPx()
+        binding.rootClickMask.isClickable = true
+        binding.ibSuper.contentDescription = "小窗菜单，按住拖动"
+        binding.cvBarClickMask.contentDescription = "上滑关闭，下滑全屏"
         binding.ibSuper.setOnTouchListener { _, event ->
             moveGestureDetector.onTouchEvent(event)
             moveToTopIfNeed(event)
@@ -408,189 +366,13 @@ class AppWindow(
         }
 
         binding.ibSuper.setOnClickListener {
+            if (draggingHeader || isDestroyed || isCollapsed || isMini || compactTransition) return@setOnClickListener
             isSuperShown = true
             animateAlpha(binding.clSuperLayout, 0f, 1f)
         }
 
-        binding.cvBarClickMask.setOnTouchListener(object : View.OnTouchListener {
-             private var startRawY = 0f
-             private val threshold = 80.dpToPx()
-             private var isSwiping = false
-
-            override fun onTouch(v: View, event: MotionEvent): Boolean {
-                moveToTopIfNeed(event)
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startRawY = event.rawY
-                        isSwiping = true
-                        return true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!isSwiping) return false
-                        val diffY = event.rawY - startRawY
-                        
-                        if (diffY < 0) { // Swipe up - Shrink and fade
-                            val progress = (-diffY / threshold).coerceIn(0f, 1f)
-                            val scale = 1f - (progress * 0.3f) // Scale down to 70%
-                            val alpha = 1f - progress
-                            binding.cvParent.scaleX = scale
-                            binding.cvParent.scaleY = scale
-                            binding.cvParent.alpha = alpha
-                            
-                            binding.viewFullScreenMask.visibility = View.GONE
-                            binding.tvFullScreenPrompt.visibility = View.GONE
-                        } else { // Swipe down - Enlarge and show full screen mask
-                            val progress = (diffY / threshold).coerceIn(0f, 1f)
-                            val scale = 1f + (progress * 0.2f) // Scale up to 120%
-                            binding.cvParent.scaleX = scale
-                            binding.cvParent.scaleY = scale
-                            binding.cvParent.alpha = 1f
-                            
-                            if (diffY > threshold) {
-                                binding.viewFullScreenMask.visibility = View.VISIBLE
-                                binding.tvFullScreenPrompt.visibility = View.VISIBLE
-                            } else {
-                                binding.viewFullScreenMask.visibility = View.GONE
-                                binding.tvFullScreenPrompt.visibility = View.GONE
-                            }
-                        }
-                        return true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (!isSwiping) return false
-                        val diffY = event.rawY - startRawY
-                        
-                        if (diffY < -threshold) { // Swipe up past threshold - Close
-                            animateScaleThenResize(
-                                binding.cvParent,
-                                binding.cvParent.scaleX, binding.cvParent.scaleY,
-                                0f, 0f,
-                                0.5f, 0.5f,
-                                0, 0,
-                                context
-                            ) {
-                                onDestroy()
-                            }
-                        } else if (diffY > threshold) { // Swipe down past threshold - Full Screen
-                            getTopRootTask()?.runCatching {
-                                Instances.activityTaskManager.moveRootTaskToDisplay(taskId, 0)
-                                Instances.activityManager.moveTaskToFront(taskId, 0)
-                            }?.onSuccess {
-                                onDestroy()
-                            }?.onFailure {
-                                resetWindow()
-                            }
-                        } else {
-                            resetWindow()
-                        }
-                        isSwiping = false
-                        return true
-                    }
-                }
-                return false
-            }
-
-            private fun resetWindow() {
-                binding.cvParent.animate()
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .alpha(1f)
-                    .setDuration(200)
-                    .start()
-                binding.viewFullScreenMask.visibility = View.GONE
-                binding.tvFullScreenPrompt.visibility = View.GONE
-            }
-        })
-
-        binding.cvBarSideClickMask.setOnTouchListener(object : View.OnTouchListener {
-             private var startRawY = 0f
-             private val threshold = 80.dpToPx()
-             private var isSwiping = false
-
-            override fun onTouch(v: View, event: MotionEvent): Boolean {
-                moveToTopIfNeed(event)
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startRawY = event.rawY
-                        isSwiping = true
-                        return true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (!isSwiping) return false
-                        val diffY = event.rawY - startRawY
-                        
-                        if (diffY < 0) { // Swipe up - Shrink and fade
-                            val progress = (-diffY / threshold).coerceIn(0f, 1f)
-                            val scale = 1f - (progress * 0.3f)
-                            val alpha = 1f - progress
-                            binding.cvParent.scaleX = scale
-                            binding.cvParent.scaleY = scale
-                            binding.cvParent.alpha = alpha
-                            
-                            binding.viewFullScreenMask.visibility = View.GONE
-                            binding.tvFullScreenPrompt.visibility = View.GONE
-                        } else { // Swipe down - Enlarge and show full screen mask
-                            val progress = (diffY / threshold).coerceIn(0f, 1f)
-                            val scale = 1f + (progress * 0.2f)
-                            binding.cvParent.scaleX = scale
-                            binding.cvParent.scaleY = scale
-                            binding.cvParent.alpha = 1f
-                            
-                            if (diffY > threshold) {
-                                binding.viewFullScreenMask.visibility = View.VISIBLE
-                                binding.tvFullScreenPrompt.visibility = View.VISIBLE
-                            } else {
-                                binding.viewFullScreenMask.visibility = View.GONE
-                                binding.tvFullScreenPrompt.visibility = View.GONE
-                            }
-                        }
-                        return true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (!isSwiping) return false
-                        val diffY = event.rawY - startRawY
-                        
-                        if (diffY < -threshold) { // Swipe up past threshold - Close
-                            animateScaleThenResize(
-                                binding.cvParent,
-                                binding.cvParent.scaleX, binding.cvParent.scaleY,
-                                0f, 0f,
-                                0.5f, 0.5f,
-                                0, 0,
-                                context
-                            ) {
-                                onDestroy()
-                            }
-                        } else if (diffY > threshold) { // Swipe down past threshold - Full Screen
-                            getTopRootTask()?.runCatching {
-                                Instances.activityTaskManager.moveRootTaskToDisplay(taskId, 0)
-                                Instances.activityManager.moveTaskToFront(taskId, 0)
-                            }?.onSuccess {
-                                onDestroy()
-                            }?.onFailure {
-                                resetWindow()
-                            }
-                        } else {
-                            resetWindow()
-                        }
-                        isSwiping = false
-                        return true
-                    }
-                }
-                return false
-            }
-
-            private fun resetWindow() {
-                binding.cvParent.animate()
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .alpha(1f)
-                    .setDuration(200)
-                    .start()
-                binding.viewFullScreenMask.visibility = View.GONE
-                binding.tvFullScreenPrompt.visibility = View.GONE
-            }
-        })
+        bindHandle(binding.cvBarClickMask)
+        bindHandle(binding.cvBarSideClickMask)
 
         rightResize(binding.ibRightResize)
 
@@ -733,6 +515,7 @@ class AppWindow(
             originalWidth = binding.cvParent.width
             originalHeight = binding.cvParent.height
             binding.cvParent.visibility = View.VISIBLE
+            keepInScreen(animate = false)
 
             if (fromGesture) {
                 setBackgroundWrapContent()
@@ -795,6 +578,7 @@ class AppWindow(
     fun onDestroy() {
         if (isDestroyed) return
         isDestroyed = true
+        hideCornerDropZone()
         hostedTaskValidationToken++
 
         mainScope.cancel()
@@ -925,7 +709,6 @@ class AppWindow(
 
             binding.ibMinimize.imageTintList = ColorStateList.valueOf(onNavigationBar)
             binding.ibFullscreen.imageTintList = ColorStateList.valueOf(onNavigationBar)
-            binding.ibRightResize.imageTintList = ColorStateList.valueOf(onNavigationBar)
         }
     }
 
@@ -1101,7 +884,7 @@ class AppWindow(
     }
 
     private fun resizeVirtualDisplay(width: Int, height: Int) {
-        if (isDestroyed || !::virtualDisplay.isInitialized || width <= 0 || height <= 0) return
+        if (isDestroyed || isMini || isCollapsed || compactTransition || !::virtualDisplay.isInitialized || width <= 0 || height <= 0) return
         if (lastSurfaceWidth == width && lastSurfaceHeight == height && lastSurfaceDpi == newDpi) return
         virtualDisplay.resize(width, height, newDpi)
         lastSurfaceWidth = width
@@ -1121,9 +904,12 @@ class AppWindow(
     private fun finishMoveGesture(event: MotionEvent) {
         if (event.action != MotionEvent.ACTION_UP && event.action != MotionEvent.ACTION_CANCEL) return
 
+        if (compactTransition || isDestroyed) return
         xFlingAnimation?.cancel()
         yFlingAnimation?.cancel()
         val dropTarget = currentHighlightedCorner
+        if (event.action == MotionEvent.ACTION_UP && draggingHeader && !isMini && !isCollapsed && dropTarget in 0..5)
+            restoreAt = dragOrigin
         currentHighlightedCorner = -1
         hideCornerDropZone()
 
@@ -1131,9 +917,14 @@ class AppWindow(
             keepInScreen()
             return
         }
-        when (dropTarget) {
-            in 0..3 -> changeMini(dropTarget)
-            4, 5 -> changeCollapsed()
+        when {
+            isCollapsed && draggingHeader -> settleCompact()
+            dropTarget in 0..3 && !isMini && !isCollapsed -> changeMini(dropTarget)
+            dropTarget in 4..5 && !isCollapsed -> {
+                // Align the bubble with the finger, not the centre of the old window.
+                pendingEdge = (dropTarget == 5) to event.rawY.toInt()
+                changeCollapsed()
+            }
             else -> keepInScreen()
         }
     }
@@ -1151,7 +942,16 @@ class AppWindow(
                 height = oldWidth
             }
         }
-        return width to height
+        // Overlay coordinates start below the status bar, not at physical y=0.
+        val insets = runCatching {
+            Instances.windowManager.currentWindowMetrics.windowInsets
+        }.getOrNull()
+        val top = insets?.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars())?.top ?: 0
+        val bottom = insets?.getInsetsIgnoringVisibility(
+            android.view.WindowInsets.Type.mandatorySystemGestures() or
+                android.view.WindowInsets.Type.navigationBars()
+        )?.bottom ?: 0
+        return width to PadMotion.usableHeight(height, top, bottom, 1.dpToPx(), !isMini && !isCollapsed)
     }
 
     private fun keepInScreenAfterRotation(rotation: Int, pass: Int = 0) {
@@ -1165,6 +965,7 @@ class AppWindow(
 
     private fun keepInScreen(animate: Boolean = true, expectedRotation: Int? = null) {
         binding.root.post {
+            if (isDestroyed || !binding.root.isAttachedToWindow || compactTransition) return@post
             val params = binding.root.layoutParams as WindowManager.LayoutParams
             val (screenWidth, screenHeight) = getScreenSize(expectedRotation)
 
@@ -1229,6 +1030,9 @@ class AppWindow(
         animateResize(
             view, startWidth, endWidth, startHeight, endHeight, context,
             onUpdate = { currentViewWidth, currentViewHeight ->
+                if (view === binding.cvBackground && pinnedContent) {
+                    scaleContent(currentViewWidth, currentViewHeight)
+                }
                 val currentParams = binding.root.layoutParams as WindowManager.LayoutParams
                 val displayMetrics = getRealScreenMetrics()
                 val screenWidth = displayMetrics.widthPixels
@@ -1252,83 +1056,139 @@ class AppWindow(
         )
     }
 
-    // minimizes the floating window a bar-less only-content floating window
+    // Keep the virtual display and its child at the same pixel dimensions.
+    // Resizing only the enclosing CardView crops SurfaceView instead of scaling it.
+    private var pinnedContent = false
+
+    private fun pinContent() {
+        if (pinnedContent) return
+        pinnedContent = true
+        binding.background.apply {
+            pivotX = 0f
+            pivotY = 0f
+            updateLayoutParams {
+                width = originalWidth
+                height = originalHeight
+            }
+        }
+    }
+
+    private fun scaleContent(w: Int, h: Int) {
+        val factor = minOf(w.toFloat() / originalWidth.coerceAtLeast(1),
+            h.toFloat() / originalHeight.coerceAtLeast(1)).coerceIn(0f, 1f)
+        binding.background.scaleX = factor
+        binding.background.scaleY = factor
+    }
+
+    private fun unpinContent() {
+        pinnedContent = false
+        binding.background.apply {
+            scaleX = 1f
+            scaleY = 1f
+            updateLayoutParams {
+                width = ViewGroup.LayoutParams.MATCH_PARENT
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+        }
+    }
+
+    private fun rememberNormal() {
+        if (isMini || isCollapsed) return
+        if (restoreAt == null) restoreAt = params.x to params.y
+        if (binding.cvBackground.width > 0 && binding.cvBackground.height > 0) {
+            originalWidth = binding.cvBackground.width
+            originalHeight = binding.cvBackground.height
+        }
+    }
+
+    private fun restorePosition() {
+        val at = restoreAt
+        restoreAt = null
+        bindingLeftBackGesture.root.visibility = View.VISIBLE
+        bindingRightBackGesture.root.visibility = View.VISIBLE
+        binding.ibRightResize.visibility = View.VISIBLE
+        binding.root.postOnAnimation {
+            compactTransition = false
+            if (!isDestroyed && !isMini && !isCollapsed && at != null) {
+                params.x = at.first
+                params.y = at.second
+                runCatching { Instances.windowManager.updateViewLayout(binding.root, params) }
+                keepInScreen(false)
+            }
+        }
+    }
+
+    private var pendingEdge: Pair<Boolean, Int>? = null
+
+    private fun settleCompact() {
+        binding.root.postOnAnimation {
+            if (isDestroyed || !isCollapsed || !binding.root.isAttachedToWindow) return@postOnAnimation
+            val (sw,sh) = getScreenSize()
+            val edge = pendingEdge
+            pendingEdge = null
+            val anchor = if (edge == null) params.x else if (edge.first) sw else 0
+            val targetY = if (edge == null) params.y else
+                edge.second - (getRealScreenMetrics().heightPixels - sh) - binding.root.height / 2
+            val x = PadMotion.edge(anchor, sw, binding.root.width, 6.dpToPx().toInt())
+            val y = PadMotion.clamp(targetY, sh, binding.root.height, 36.dpToPx().toInt())
+            val oldX = params.x
+            val oldY = params.y
+            keepInScreenAnimator?.cancel()
+            keepInScreenAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 210L
+                interpolator = DecelerateInterpolator(1.6f)
+                addUpdateListener {
+                    if (isDestroyed || !isCollapsed) return@addUpdateListener
+                    val f = it.animatedValue as Float
+                    params.x = oldX + ((x - oldX) * f).toInt()
+                    params.y = oldY + ((y - oldY) * f).toInt()
+                    runCatching { Instances.windowManager.updateViewLayout(binding.root, params) }
+                }
+                start()
+            }
+        }
+    }
+
     private fun changeMini(targetCorner: Int? = null) {
+        if (isDestroyed || compactTransition) return
+        rememberNormal()
+        keepInScreenAnimator?.cancel()
         xFlingAnimation?.cancel()
         yFlingAnimation?.cancel()
         cancelVirtualDisplayTouch()
         isCollapsed = false
         isResize = false
 
+        compactTransition = true
+        pinContent()
         if (isMini) {
             isMini = false
-            isResize = true
-            if (surfaceView is SurfaceView) {
-                binding.cvBackground.updateLayoutParams {
-                    width = originalWidth
-                    height = originalHeight
-                }
+            animateResizeCentered(binding.cvBackground,
+                binding.cvBackground.width, originalWidth,
+                binding.cvBackground.height, originalHeight) {
+                unpinContent()
                 setBackgroundWrapContent()
                 setParrentWrapContent()
-                keepInScreen()
+                isResize = true
                 updateBarControllerVisibility()
-            } else {
-                binding.cvBackground.updateLayoutParams {
-                    width = originalWidth
-                    height = originalHeight
-                }
-                animateScaleThenResize(
-                    binding.cvBackground,
-                    0.5F, 0.5F,
-                    1F, 1F,
-                    0.5F, 0.5F,
-                    originalWidth, originalHeight,
-                    context
-                ){
-                    setBackgroundWrapContent()
-                    setParrentWrapContent()
-                    bindingLeftBackGesture.root.visibility = View.VISIBLE
-                    bindingRightBackGesture.root.visibility = View.VISIBLE
-                    keepInScreen()
-                }
+                restoreSurfaceInteraction()
+                restorePosition()
             }
-
-            binding.ibRightResize.visibility = View.VISIBLE
-            updateBarControllerVisibility()
-            restoreSurfaceInteraction()
-
             return
         }
-        else if (!isMini) {
-            binding.rootClickMask.visibility = View.VISIBLE
-            binding.rlBarControllerBottom.visibility = View.GONE
-            binding.rlBarControllerSide.visibility = View.GONE
-            isMini = true
-
-            if (config.surfaceView == 1) {
-                binding.cvBackground.updateLayoutParams {
-                    width = originalWidth/2
-                    height = originalHeight/2
-                }
-                if (targetCorner != null) snapMiniToCorner(targetCorner) else keepInScreen()
-            } else {
-                animateResizeCentered(
-                    binding.cvBackground,
-                    originalWidth, originalWidth/2,
-                    originalHeight, originalHeight/2
-                ){
-                    isResize = true
-                    bindingLeftBackGesture.root.visibility = View.GONE
-                    bindingRightBackGesture.root.visibility = View.GONE
-                    if (targetCorner != null) snapMiniToCorner(targetCorner) else keepInScreen()
-                }
-            }
-
-            binding.ibRightResize.visibility = View.GONE
-            surfaceView.setOnTouchListener(null)
-            surfaceView.setOnGenericMotionListener(null)
-
-            return
+        isMini = true
+        binding.rootClickMask.visibility = View.VISIBLE
+        binding.rlBarControllerBottom.visibility = View.GONE
+        binding.rlBarControllerSide.visibility = View.GONE
+        bindingLeftBackGesture.root.visibility = View.GONE
+        bindingRightBackGesture.root.visibility = View.GONE
+        binding.ibRightResize.visibility = View.GONE
+        surfaceView.setOnTouchListener(null)
+        surfaceView.setOnGenericMotionListener(null)
+        animateResizeCentered(binding.cvBackground,
+            originalWidth, originalWidth / 2, originalHeight, originalHeight / 2) {
+            compactTransition = false
+            if (targetCorner != null) snapMiniToCorner(targetCorner) else keepInScreen()
         }
     }
 
@@ -1347,6 +1207,12 @@ class AppWindow(
     }
 
     private fun changeCollapsed() {
+        if (isDestroyed || compactTransition) return
+        compactTransition = true
+        keepInScreenAnimator?.cancel()
+        rememberNormal()
+        pinContent()
+        binding.ibRightResize.visibility = View.GONE
         cancelVirtualDisplayTouch()
         isResize = false
         if (isCollapsed) {
@@ -1372,14 +1238,15 @@ class AppWindow(
             binding.appIcon, 40.dpToPx().toInt(), 0, 40.dpToPx().toInt(), 0) {
             binding.cvappIcon.visibility = View.GONE
             animateResizeCentered(binding.cvBackground, 0, originalWidth, 0, originalHeight) {
+                unpinContent()
                 setBackgroundWrapContent()
                 setParrentWrapContent()
                 updateBarControllerVisibility()
 
                 binding.cvappIcon.visibility = View.GONE
                 isResize = true
-                keepInScreen()
                 restoreSurfaceInteraction()
+                restorePosition()
             }
         }
     }
@@ -1393,7 +1260,8 @@ class AppWindow(
             binding.cvappIcon.radius = 24.dpToPx()
             binding.background.visibility = View.GONE
             animateResizeCentered(binding.appIcon, 0, 40.dpToPx().toInt(), 0, 40.dpToPx().toInt()) {
-                keepInScreen()
+                compactTransition = false
+                settleCompact()
             }
 
             isResize = true
@@ -1403,9 +1271,9 @@ class AppWindow(
     private fun snapMiniToCorner(corner: Int) {
         binding.root.post {
             if (isDestroyed || !isMini) return@post
-            val metrics = getRealScreenMetrics()
-            val maxX = (metrics.widthPixels - binding.root.width).coerceAtLeast(0)
-            val maxY = (metrics.heightPixels - binding.root.height).coerceAtLeast(0)
+            val (sw, sh) = getScreenSize()
+            val maxX = (sw - binding.root.width).coerceAtLeast(0)
+            val maxY = (sh - binding.root.height).coerceAtLeast(0)
             val margin = 12.dpToPx().toInt()
             val params = binding.root.layoutParams as WindowManager.LayoutParams
             params.x = if (corner == 1 || corner == 3) {
@@ -1458,60 +1326,135 @@ class AppWindow(
         return floor(diagonalPixels / screenSizeInInches).toInt()
     }
 
-    private fun rightResize(ibResize: ImageButton) {
-        ibResize.setOnTouchListener(object : View.OnTouchListener {
-            var beginX = 0F
-            var beginY = 0F
-            var beginWidth = 0
-            var beginHeight = 0
+    private fun bindHandle(handle: View) {
+        var threshold = 76.dpToPx()
+        val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var tracking = false
+        var preview = PadMotion.STAY
 
-            var offsetX = 0F
-            var offsetY = 0F
-
-            override fun onTouch(v: View, event: MotionEvent): Boolean {
-                when(event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        beginX = event.rawX
-                        beginY = event.rawY
-                        binding.vSizePreviewer.layoutParams.let {
-                            beginWidth = it.width
-                            beginHeight = it.height
-                        }
-                        binding.vSizePreviewer.visibility = View.VISIBLE
-                        binding.cvParent.strokeWidth = 0
+        fun reset() {
+            binding.viewFullScreenMask.visibility = View.GONE
+            binding.tvFullScreenPrompt.visibility = View.GONE
+            binding.cvParent.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                .setInterpolator(DecelerateInterpolator()).setDuration(170L).start()
+            preview = PadMotion.STAY
+        }
+        handle.setOnClickListener { binding.ibSuper.performClick() }
+        handle.setOnTouchListener { view, event ->
+            if (isDestroyed || isMini || isCollapsed || compactTransition) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    val remaining = getRealScreenMetrics().heightPixels - downY
+                    threshold = PadMotion.downThreshold(remaining, 1.dpToPx())
+                    tracking = true
+                    preview = PadMotion.STAY
+                    binding.cvParent.animate().cancel()
+                }
+                MotionEvent.ACTION_MOVE -> if (tracking) {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    val distance = if (dy < 0f) 76.dpToPx() else threshold
+                    val mode = PadMotion.action(dx, dy, distance, false)
+                    if (preview != mode && mode != PadMotion.STAY) {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
                     }
-                    MotionEvent.ACTION_MOVE -> {
-                        offsetX = event.rawX - beginX
-                        offsetY = event.rawY - beginY
-                        val metrics = context.resources.displayMetrics
-                        val minWidth = 180.dpToPx().toInt()
-                        val minHeight = 220.dpToPx().toInt()
-                        val maxWidth = (metrics.widthPixels - params.x.coerceAtLeast(0))
-                            .coerceAtLeast(minWidth)
-                        val maxHeight = (metrics.heightPixels - params.y.coerceAtLeast(0))
-                            .coerceAtLeast(minHeight)
-                        binding.vSizePreviewer.updateLayoutParams {
-                            width = (beginWidth + offsetX.toInt()).coerceIn(minWidth, maxWidth)
-                            height = (beginHeight + offsetY.toInt()).coerceIn(minHeight, maxHeight)
+                    preview = mode
+                    val fraction = if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) 0f
+                        else (dy / distance).coerceIn(-1f, 1f)
+                    val scale = 1f + fraction * (if (fraction < 0f) 0.18f else 0.09f)
+                    binding.cvParent.scaleX = scale
+                    binding.cvParent.scaleY = scale
+                    binding.cvParent.alpha = 1f + fraction.coerceAtMost(0f) * 0.22f
+                    val visibility = if (mode == PadMotion.STAY) View.GONE else View.VISIBLE
+                    binding.tvFullScreenPrompt.text = if (mode == PadMotion.FULL) "松手全屏" else "松手关闭"
+                    binding.tvFullScreenPrompt.visibility = visibility
+                    binding.viewFullScreenMask.visibility = visibility
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                    tracking = false
+                    reset()
+                }
+                MotionEvent.ACTION_UP -> if (tracking) {
+                    tracking = false
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    val action = PadMotion.action(dx, dy, if (dy < 0f) 76.dpToPx() else threshold, false)
+                    binding.viewFullScreenMask.visibility = View.GONE
+                    binding.tvFullScreenPrompt.visibility = View.GONE
+                    when (action) {
+                        PadMotion.CLOSE -> binding.ibClose.performClick()
+                        PadMotion.FULL -> {
+                            reset()
+                            binding.ibFullscreen.performClick()
                         }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        binding.vSizePreviewer.post {
-                            surfaceView.updateLayoutParams {
-                                width = binding.vSizePreviewer.width
-                                height = binding.vSizePreviewer.height
+                        else -> {
+                            reset()
+                            if (kotlin.math.abs(dx) < slop && kotlin.math.abs(dy) < slop) {
+                                draggingHeader = false
+                                view.performClick()
                             }
                         }
-
-                        binding.vSizePreviewer.visibility = View.GONE
-                        moveToTopIfNeed(event)
-                        binding.cvParent.strokeWidth = 2.dpToPx().toInt()
-                        keepInScreen()
                     }
                 }
-                return true
             }
-        })
+            true
+        }
+    }
+
+    private fun rightResize(ibResize: ImageButton) {
+        var startX = 0f
+        var startY = 0f
+        var initialW = 0
+        var initialH = 0
+        var tracking = false
+        var limitW = 0
+        var limitH = 0
+        ibResize.setOnTouchListener { _, event ->
+            if (isDestroyed || isCollapsed || isMini || compactTransition) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    initialW = surfaceView.width
+                    initialH = surfaceView.height
+                    if (initialW <= 0 || initialH <= 0) return@setOnTouchListener false
+                    val (sw,sh) = getScreenSize()
+                    val pad = 8.dpToPx().toInt()
+                    limitW = (sw - params.x.coerceAtLeast(0) - binding.root.width + initialW - pad).coerceAtLeast(initialW)
+                    limitH = (sh - params.y.coerceAtLeast(0) - binding.root.height + initialH - pad).coerceAtLeast(initialH)
+                    binding.vSizePreviewer.updateLayoutParams { width = initialW; height = initialH }
+                    binding.vSizePreviewer.visibility = View.VISIBLE
+                    tracking = true
+                }
+                MotionEvent.ACTION_MOVE -> if (tracking) {
+                    binding.vSizePreviewer.updateLayoutParams {
+                        width = (initialW + (event.rawX - startX).toInt()).coerceIn(minOf(limitW,180.dpToPx().toInt()),limitW)
+                        height = (initialH + (event.rawY - startY).toInt()).coerceIn(minOf(limitH,220.dpToPx().toInt()),limitH)
+                    }
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> if (tracking) {
+                    tracking = false
+                    val preview = binding.vSizePreviewer.layoutParams
+                    val commit = event.actionMasked == MotionEvent.ACTION_UP
+                    val w = if (commit) preview.width else initialW
+                    val h = if (commit) preview.height else initialH
+                    binding.vSizePreviewer.visibility = View.GONE
+                    binding.vSizePreviewer.updateLayoutParams { width = w; height = h }
+                    if (commit) {
+                        originalWidth = binding.cvBackground.width + w - initialW
+                        originalHeight = binding.cvBackground.height + h - initialH
+                        surfaceView.updateLayoutParams { width = w; height = h }
+                        moveToTopIfNeed(event)
+                        binding.root.postOnAnimation { if (!isDestroyed) keepInScreen() }
+                    }
+                }
+            }
+            true
+        }
     }
 
     fun forwardMotionEvent(event: MotionEvent) {
@@ -1656,6 +1599,8 @@ class AppWindow(
             val params = binding.root.layoutParams as WindowManager.LayoutParams
             startX = params.x
             startY = params.y
+            dragOrigin = startX to startY
+            draggingHeader = false
             currentHighlightedCorner = -1
             return true
         }
@@ -1669,6 +1614,8 @@ class AppWindow(
         ): Boolean {
             e1 ?: return false
             val params = binding.root.layoutParams as WindowManager.LayoutParams
+            if (isDestroyed || compactTransition) return false
+            draggingHeader = true
             params.x = (startX + (e2.rawX - e1.rawX)).toInt()
             params.y = (startY + (e2.rawY - e1.rawY)).toInt()
             Instances.windowManager.updateViewLayout(binding.root, params)
@@ -1678,8 +1625,13 @@ class AppWindow(
             lastX = e2.rawX
             lastY = e2.rawY
 
-            showCornerDropZone()
-            currentHighlightedCorner = cornerDropZoneView?.updateHighlight(e2.rawX, e2.rawY) ?: -1
+            if (!isCollapsed) {
+                showCornerDropZone()
+                val zone = cornerDropZoneView?.updateHighlight(e2.rawX, e2.rawY) ?: -1
+                if (zone >= 0 && zone != currentHighlightedCorner)
+                    binding.root.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                currentHighlightedCorner = zone
+            }
             return true
         }
 
@@ -1755,7 +1707,8 @@ class AppWindow(
             return true
         }
 
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (isDestroyed || compactTransition) return true
             if (isCollapsed) {
                 isMini = false // Always restore to Normal window from Collapsed state
                 changeCollapsed()

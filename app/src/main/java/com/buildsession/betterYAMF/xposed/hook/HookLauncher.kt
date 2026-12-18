@@ -145,7 +145,9 @@ class HookLauncher : IXposedHookLoadPackage, IXposedHookZygoteInit {
             
             // 横屏下让释放区更宽一些，竖屏下保持原
             // HyperOS-style compact quarter circle anchored to the upper-right corner.
-            val zoneSize = (96 * context.resources.displayMetrics.density).toInt()
+            val density = context.resources.displayMetrics.density
+            val zoneSize = (minOf(mScreenWidth, mScreenHeight) * 0.16f)
+                .coerceIn(96f * density, 136f * density).toInt()
                 .coerceAtMost((min(mScreenWidth, mScreenHeight) * .28f).toInt())
             mDropZoneRect.set(mScreenWidth - zoneSize, 0, mScreenWidth, zoneSize)
             

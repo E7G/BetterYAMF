@@ -4,8 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -30,23 +28,17 @@ import com.buildsession.betterYAMF.common.runMain
 import com.buildsession.betterYAMF.databinding.ActivityMainBinding
 import com.buildsession.betterYAMF.manager.applist.AppListWindow
 import com.buildsession.betterYAMF.manager.services.YAMFManagerProxy
-import com.buildsession.betterYAMF.manager.sidebar.Action
 import com.buildsession.betterYAMF.manager.sidebar.SidebarMenuService
 import com.buildsession.betterYAMF.manager.sidebar.SidebarService
 import com.buildsession.betterYAMF.manager.ui.setting.SettingActivity
 import com.buildsession.betterYAMF.manager.utils.TipUtil
 import com.buildsession.betterYAMF.xposed.IOpenCountListener
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private var _binding: ActivityMainBinding? = null
     private val binding get() = _binding
     lateinit var config: Config
-    private val CODE_DRAW_OVER_OTHER_APP_PERMISSION = 2084
 
     companion object {
         const val TAG = "reYAMF_MainActivity"
@@ -80,13 +72,16 @@ class MainActivity : AppCompatActivity() {
         YAMFManagerProxy.registerOpenCountListener(openCountListener)
         initUi()
 
-        if (!Settings.canDrawOverlays(this)) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            startActivityForResult(intent, CODE_DRAW_OVER_OTHER_APP_PERMISSION)
-        } else {}
+    }
+
+    // The system window does not use the app's overlay permission. Only the
+    // optional sidebar needs it; returning without granting must not exit.
+    private fun sidebarAllowed(): Boolean {
+        if (Settings.canDrawOverlays(this)) return true
+        Toast.makeText(this, "仅侧边栏需要悬浮窗权限，允许后请再次点按", Toast.LENGTH_LONG).show()
+        val page = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+        if (page.resolveActivity(packageManager) != null) startActivity(page)
+        return false
     }
 
     private fun initUi() {
@@ -158,11 +153,15 @@ class MainActivity : AppCompatActivity() {
 
         binding?.apply {
             btLaunchSideBar.setOnClickListener {
-                launchSidebar(Action.START.name)
+                if (sidebarAllowed()) startService(Intent(this@MainActivity, SidebarService::class.java))
             }
 
             msSideBar.isChecked = config.launchSideBarAtBoot
             msSideBar.setOnCheckedChangeListener { _, isChecked ->
+                if (isChecked && !sidebarAllowed()) {
+                    msSideBar.isChecked = false
+                    return@setOnCheckedChangeListener
+                }
                 config.launchSideBarAtBoot = isChecked
                 YAMFManagerProxy.updateConfig(gson.toJson(config))
             }
@@ -171,18 +170,10 @@ class MainActivity : AppCompatActivity() {
             msSideBarPosition.setOnCheckedChangeListener { _, isChecked ->
                 config.sidebarPosition = isChecked
                 YAMFManagerProxy.updateConfig(gson.toJson(config))
-                CoroutineScope(Dispatchers.IO).launch {
-                    launchSidebar(Action.STOP.name)
-                    delay(1000)
-                    launchSidebar(Action.START.name)
-                }
+                refreshSidebar()
             }
 
-            if (config.enableSidebar) {
-                innerClSidebar.visibility = View.VISIBLE
-            } else {
-                innerClSidebar.visibility = View.GONE
-            }
+            innerClSidebar.visibility = if (config.enableSidebar) View.VISIBLE else View.GONE
 
             msEnableSideBar.isChecked = config.enableSidebar
 
@@ -193,6 +184,11 @@ class MainActivity : AppCompatActivity() {
                     innerClSidebar.visibility = View.GONE
                 }
 
+                if (!isChecked) {
+                    msSideBar.isChecked = false
+                    stopService(Intent(this@MainActivity, SidebarService::class.java))
+                    stopService(Intent(this@MainActivity, com.buildsession.betterYAMF.manager.sidebar.SidebarMenuService::class.java))
+                }
                 config.enableSidebar = isChecked
                 YAMFManagerProxy.updateConfig(gson.toJson(config))
             }
@@ -204,21 +200,17 @@ class MainActivity : AppCompatActivity() {
                     tvTransparencyValue.text = "${slider.value.toInt()}"
                     config.sidebarTransparency = slider.value.toInt()
                     YAMFManagerProxy.updateConfig(gson.toJson(config))
-                    launchSidebar(Action.STOP.name)
-
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        try {
-                            launchSidebar(Action.START.name)
-                        } catch (e: Exception) {
-                        }
-                    }, 500)
+                    refreshSidebar()
                 }
             })
         }
     }
 
-    private fun launchSidebar(action: String) {
-        startService(Intent(this, SidebarService::class.java))
+    private fun refreshSidebar() {
+        val service = Intent(this, SidebarService::class.java)
+        if (stopService(service) && config.enableSidebar && Settings.canDrawOverlays(this)) {
+            startService(service)
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu?): Boolean {
@@ -269,24 +261,6 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             else -> false
-        }
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == CODE_DRAW_OVER_OTHER_APP_PERMISSION) {
-            if (resultCode == RESULT_OK) {
-                //startService(Intent(this, SidebarUserSpace::class.java))
-            } else {
-                Toast.makeText(
-                    this,
-                    "Draw over other app permission not available. Closing the application",
-                    Toast.LENGTH_SHORT
-                ).show()
-
-                finish()
-            }
-        } else {
-            super.onActivityResult(requestCode, resultCode, data)
         }
     }
 

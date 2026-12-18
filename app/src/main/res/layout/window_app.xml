@@ -192,7 +192,7 @@
                     android:id="@+id/tvFullScreenPrompt"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Release to Full Screen"
+                    android:text="@string/pad_full_hint"
                     android:textColor="#FFFFFF"
                     android:textSize="16sp"
                     android:textStyle="bold"
@@ -309,7 +309,7 @@
                                 android:layout_height="0dp"
                                 android:layout_weight="1"
                                 android:background="?android:attr/selectableItemBackground"
-                                android:contentDescription="@string/fullscreen_desc"
+                                android:contentDescription="@string/collapse"
                                 android:src="@drawable/ic_collapse" />
 
                             <TextView
@@ -353,13 +353,13 @@
 
     <ImageButton
         android:id="@+id/ibRightResize"
-        android:layout_width="30dp"
-        android:layout_height="30dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:background="@android:color/transparent"
         android:contentDescription="@string/resize_desc"
-        android:elevation="10dp"
-        android:layout_marginStart="-20dp"
-        android:layout_marginBottom="-15dp"
-        app:layout_constraintBottom_toTopOf="@+id/rlBarControllerBottom"
-        app:layout_constraintStart_toStartOf="@+id/rlBarControllerSide" />
+        android:elevation="20dp"
+        android:padding="7dp"
+        android:src="@drawable/pad_resize_handle"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="@id/cvParent" />
 </androidx.constraintlayout.widget.ConstraintLayout>

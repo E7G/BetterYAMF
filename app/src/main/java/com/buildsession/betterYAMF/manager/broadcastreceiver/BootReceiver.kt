@@ -21,7 +21,7 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             config = gson.fromJson(YAMFManagerProxy.configJson, Config::class.java)
 
-            if (config.launchSideBarAtBoot) {
+            if (config.enableSidebar && config.launchSideBarAtBoot && android.provider.Settings.canDrawOverlays(context)) {
                 application.startService(Intent(application, SidebarService::class.java))
             }
         }

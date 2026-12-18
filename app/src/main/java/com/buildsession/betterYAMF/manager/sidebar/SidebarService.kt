@@ -64,6 +64,10 @@ class SidebarService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return
+        }
 
         if (!isServiceRunning) {
             isServiceRunning = true
@@ -284,5 +288,12 @@ class SidebarService : Service() {
             Log.d("reYAMF", "Sidebar killed")
         }
         setServiceState(this, ServiceState.STOPPED)
+    }
+
+    override fun onDestroy() {
+        if (::binding.isInitialized && ::windowManager.isInitialized && binding.root.isAttachedToWindow) {
+            runCatching { windowManager.removeViewImmediate(binding.root) }
+        }
+        super.onDestroy()
     }
 }
